@@ -32,8 +32,22 @@ _NEW_PARAM_MODELS = frozenset(
         "gpt-5.1",
         "gpt-5.2",
         "gpt-5.4",
+        "GLM-5.1",  # Zhipu AI reasoning model
     }
 )
+
+# Max completion tokens limits per model to prevent API timeout
+_MAX_COMPLETION_TOKENS = {
+    "GLM-5.1": 16384,  # GLM-5.1 timeout issue: 131072 causes hang, 16384 safe
+    # OpenAI o3/o4 models can handle larger values
+    "o3": 65536,
+    "o3-mini": 32768,
+    "o4-mini": 32768,
+    "gpt-5": 65536,
+    "gpt-5.1": 65536,
+    "gpt-5.2": 65536,
+    "gpt-5.4": 65536,
+}
 
 _NO_TEMPERATURE_MODELS = frozenset(
     {
@@ -80,7 +94,9 @@ class LLMConfig:
     temperature: float = 0.7
     max_retries: int = 3
     retry_base_delay: float = 2.0
-    timeout_sec: int = 300
+    timeout_sec: int = 86400  # 24 hours for complex reasoning tasks
+    probe_interval_sec: int = 60  # Check progress every minute
+    enable_probes: bool = True  # Enable progress monitoring
     user_agent: str = _DEFAULT_USER_AGENT
     # MetaClaw bridge: extra headers for proxy requests
     extra_headers: dict[str, str] = field(default_factory=dict)
@@ -161,6 +177,8 @@ class LLMClient:
             fallback_models=list(rc_config.llm.fallback_models or []),
             fallback_url=fallback_url,
             fallback_api_key=fallback_api_key,
+            timeout_sec=getattr(rc_config.llm, "timeout_sec", 300),
+            max_retries=getattr(rc_config.llm, "max_retries", 3),
         )
         client = cls(config)
 
@@ -403,8 +421,14 @@ class LLMClient:
 
                 # Use correct token parameter based on model
                 if any(model.startswith(prefix) for prefix in _NEW_PARAM_MODELS):
-                    reasoning_min = 32768
-                    body["max_completion_tokens"] = max(max_tokens, reasoning_min)
+                    # Get model-specific limit and minimum
+                    model_limit = _MAX_COMPLETION_TOKENS.get(model, 65536)
+                    # For most models, use 32768 as minimum, but allow model-specific override
+                    reasoning_min = min(32768, model_limit)
+                    # Cap the requested max_tokens at the model's limit
+                    safe_max = min(max_tokens, model_limit)
+                    # Ensure we meet the minimum requirement
+                    body["max_completion_tokens"] = max(safe_max, reasoning_min)
                 else:
                     body["max_tokens"] = max_tokens
 
@@ -548,6 +572,11 @@ class LLMClient:
 
         message = choice.get("message", {})
         content = message.get("content") or ""
+
+        # GLM-5.1 returns reasoning in reasoning_content field
+        # Fall back to reasoning_content if content is empty
+        if not content:
+            content = message.get("reasoning_content") or ""
 
         return LLMResponse(
             content=content,
